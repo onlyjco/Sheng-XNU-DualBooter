@@ -18,13 +18,14 @@ permissions:
 
 jobs:
   build-root:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 180
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
-      - name: Check disk space
-        run: df -h
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h
 
       - uses: actions/checkout@v4
 
@@ -42,12 +43,51 @@ jobs:
           ref: main
           path: UniXNU-sheng
 
-      - name: Install ipsw and zstd
+      - name: Install zstd, lzfse, and blacktop/ipsw
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          brew install blacktop/tap/ipsw zstd
-          python3 --version
+          sudo apt-get update
+          sudo apt-get install -y zstd build-essential cmake git curl
+          # Build Apple's reference lzfse CLI
+          git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
+          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lzfse/build -j"$(nproc)"
+          sudo cp /tmp/lzfse/build/lzfse /usr/local/bin/lzfse
+          rm -rf /tmp/lzfse
+          lzfse -h || true
+          # Download latest blacktop/ipsw Linux x86_64 binary
+          mkdir -p /tmp/ipsw-dl
+          gh release download -R blacktop/ipsw -p "*linux_x86_64.tar.gz" -D /tmp/ipsw-dl
+          tar -xzf /tmp/ipsw-dl/*linux_x86_64.tar.gz -C /tmp/ipsw-dl
+          sudo install -m 755 /tmp/ipsw-dl/ipsw /usr/local/bin/ipsw
+          rm -rf /tmp/ipsw-dl
           ipsw --version
-          zstd --version
+          python3 --version
+
+      - name: Patch ipsw.py to support pure-Go ipsw AEA decryption on Linux
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/scripts/unixnu/ipsw.py")
+          src = p.read_text(encoding="utf-8")
+          old = """    if platform.system() != 'Darwin':
+        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"""
+          new = """    if platform.system() != 'Darwin':
+        ipsw_bin = tool('ipsw', 'blacktop/ipsw decrypts AEA archives on Linux')
+        log(f'ipsw: decrypting {path.name} on Linux via ipsw fw aea')
+        result = subprocess.run([ipsw_bin, 'fw', 'aea', str(path), '--output', str(path.parent)],
+                                capture_output=True, text=True)
+        if result.returncode or not out.is_file():
+            raise Error(f'ipsw fw aea failed on {path.name}: {(result.stderr or result.stdout)[-400:]}')
+        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())
+        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),
+                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\n')
+        return out"""
+          assert old in src, "Expected snippet not found in ipsw.py"
+          p.write_text(src.replace(old, new, 1), encoding="utf-8")
+          print("Patched UniXNU/scripts/unixnu/ipsw.py for Linux AEA decryption")
+          PY
 
       - name: Build verified raw unixnu-root image
         env:
@@ -62,21 +102,20 @@ jobs:
             --raw \
             --output unixnu-root.raw.img
           ls -lh unixnu-root.raw.img
-          # Free IPSW cache before compression
           rm -rf UniXNU/out/ipsw UniXNU/out/sheng
           df -h
 
       - name: Compress and split for Draft Release
         run: |
           mkdir -p dist
-          shasum -a 256 unixnu-root.raw.img > dist/RAW_SHA256.txt
+          sha256sum unixnu-root.raw.img > dist/RAW_SHA256.txt
           cat dist/RAW_SHA256.txt
           zstd -3 -T0 --rm unixnu-root.raw.img -o unixnu-root.raw.img.zst
           ls -lh unixnu-root.raw.img.zst
-          shasum -a 256 unixnu-root.raw.img.zst > dist/ZST_SHA256.txt
+          sha256sum unixnu-root.raw.img.zst > dist/ZST_SHA256.txt
           split -b 1800m unixnu-root.raw.img.zst dist/unixnu-root.raw.img.zst.part-
           rm -f unixnu-root.raw.img.zst
-          (cd dist && shasum -a 256 unixnu-root.raw.img.zst.part-* > SHA256SUMS.txt)
+          (cd dist && sha256sum unixnu-root.raw.img.zst.part-* > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 

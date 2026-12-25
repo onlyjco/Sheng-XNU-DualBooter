@@ -49,11 +49,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y zstd build-essential cmake git curl
-          # Build Apple's reference lzfse CLI
+          # Build and install Apple's reference lzfse CLI + liblzfse.so
           git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
           cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/lzfse/build -j"$(nproc)"
-          sudo cp /tmp/lzfse/build/lzfse /usr/local/bin/lzfse
+          sudo cmake --install /tmp/lzfse/build
+          sudo ldconfig
           rm -rf /tmp/lzfse
           lzfse -h || true
           # Download latest blacktop/ipsw Linux x86_64 binary
@@ -62,7 +63,7 @@ jobs:
           tar -xzf /tmp/ipsw-dl/ipsw_*_linux_x86_64.tar.gz -C /tmp/ipsw-dl
           sudo install -m 755 /tmp/ipsw-dl/ipsw /usr/local/bin/ipsw
           rm -rf /tmp/ipsw-dl
-          ipsw --version
+          ipsw version
           python3 --version
 
       - name: Patch ipsw.py to support pure-Go ipsw AEA decryption on Linux

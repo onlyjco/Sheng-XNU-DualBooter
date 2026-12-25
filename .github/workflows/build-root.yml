@@ -51,15 +51,15 @@ jobs:
           sudo apt-get install -y zstd build-essential cmake git curl
           # Build Apple's reference lzfse CLI
           git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
-          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release
+          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/lzfse/build -j"$(nproc)"
           sudo cp /tmp/lzfse/build/lzfse /usr/local/bin/lzfse
           rm -rf /tmp/lzfse
           lzfse -h || true
           # Download latest blacktop/ipsw Linux x86_64 binary
           mkdir -p /tmp/ipsw-dl
-          gh release download -R blacktop/ipsw -p "*linux_x86_64.tar.gz" -D /tmp/ipsw-dl
-          tar -xzf /tmp/ipsw-dl/*linux_x86_64.tar.gz -C /tmp/ipsw-dl
+          gh release download -R blacktop/ipsw -p "ipsw_*_linux_x86_64.tar.gz" -D /tmp/ipsw-dl
+          tar -xzf /tmp/ipsw-dl/ipsw_*_linux_x86_64.tar.gz -C /tmp/ipsw-dl
           sudo install -m 755 /tmp/ipsw-dl/ipsw /usr/local/bin/ipsw
           rm -rf /tmp/ipsw-dl
           ipsw --version

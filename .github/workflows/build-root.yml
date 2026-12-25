@@ -1,0 +1,92 @@
+name: build-unixnu-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_partition_gib:
+        description: "GPT partition size in GiB reserved for macOS 'unixnu' (integer >= 64)"
+        required: true
+        type: string
+        default: "142"
+      os:
+        description: "OS profile passed to make_unixnu_root.py"
+        type: string
+        default: "macos-27"
+
+permissions:
+  contents: write
+
+jobs:
+  build-root:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Check disk space
+        run: df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: UniXNU-sheng
+
+      - name: Install ipsw and zstd
+        run: |
+          brew install blacktop/tap/ipsw zstd
+          python3 --version
+          ipsw --version
+          zstd --version
+
+      - name: Build verified raw unixnu-root image
+        env:
+          PART_GIB: ${{ inputs.macos_partition_gib }}
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          python3 tools/make_unixnu_root.py \
+            --unixnu UniXNU \
+            --device UniXNU-sheng \
+            --os "$OS_PROFILE" \
+            --partition-gib "$PART_GIB" \
+            --raw \
+            --output unixnu-root.raw.img
+          ls -lh unixnu-root.raw.img
+          # Free IPSW cache before compression
+          rm -rf UniXNU/out/ipsw UniXNU/out/sheng
+          df -h
+
+      - name: Compress and split for Draft Release
+        run: |
+          mkdir -p dist
+          shasum -a 256 unixnu-root.raw.img > dist/RAW_SHA256.txt
+          cat dist/RAW_SHA256.txt
+          zstd -3 -T0 --rm unixnu-root.raw.img -o unixnu-root.raw.img.zst
+          ls -lh unixnu-root.raw.img.zst
+          shasum -a 256 unixnu-root.raw.img.zst > dist/ZST_SHA256.txt
+          split -b 1800m unixnu-root.raw.img.zst dist/unixnu-root.raw.img.zst.part-
+          rm -f unixnu-root.raw.img.zst
+          (cd dist && shasum -a 256 unixnu-root.raw.img.zst.part-* > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload to private Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PART_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          TAG="root-draft-${PART_GIB}gib-${GITHUB_RUN_ID}"
+          gh release create "$TAG" dist/* \
+            --draft \
+            --title "Draft: unixnu-root (${PART_GIB} GiB raw zstd parts)" \
+            --notes "Private draft artifact for local flashing. Delete after downloading."

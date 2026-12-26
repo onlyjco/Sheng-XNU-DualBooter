@@ -11,10 +11,12 @@ Minimal changes:
     OS4.0.4.0.XNXCNXM battmgr property ID +1 shift (UniXNU-sheng#259):
     0xe4u -> 0xe5u, 0xa5 -> 0xa6, 0xa6 -> 0xa7, 0xa7 -> 0xa8.
   * drivers/QcomIris/{kernel/VtHost.cpp,src/IrisSession.c,tests/session_host.c}:
-    Backport UniXNU/QcomIris#4 (3944d59434) only — macOS IOSurface trap 4/5
-    release fix, AV1 TD ordering, linear NV12/P010 UBWC stride omission, and
-    AV1 HFI enum/subscription fixes (idempotently skipped if SurfaceTrapRelease
-    is already present upstream).
+    Backport UniXNU/QcomIris#4 (3944d59434) — macOS IOSurface trap 4/5 release
+    fix, AV1 TD ordering, linear NV12/P010 UBWC stride omission, and AV1 HFI
+    enum/subscription fixes (idempotently skipped if SurfaceTrapRelease is
+    already present upstream), plus UniXNU/QcomIris#6 (1e8b549dd2) — avoid
+    premature per-frame dfin idle close and replay overflow in VtHost.cpp
+    (idempotently skipped if already present upstream).
   * package/WifiNet.cpp:
     Emit APPLE80211_M_SCAN_CACHE_UPDATED (kEvScanCacheUpdated = 15) when
     kScanResult iteration finishes with results (gScanCursor > 0), fixing
@@ -299,6 +301,143 @@ QCOM_IRIS_SESSION_TEST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+QCOM_IRIS_PR6_VTHOST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "void workerMain(void *argument, wait_result_t) {\n"
+        "    Session *s = static_cast<Session *>(argument);\n"
+        "    bool idle = false;\n"
+        "    for (;;) {",
+        "void workerMain(void *argument, wait_result_t) {\n"
+        "    Session *s = static_cast<Session *>(argument);\n"
+        "    bool idle = false;\n"
+        "    uint64_t idleTicks;\n"
+        "    nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleTicks);\n"
+        "    for (;;) {",
+    ),
+    (
+        "            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given\n"
+        "            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,\n"
+        "            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to\n"
+        "            // start again from (11-04). Sessions left open are makeRoom's.\n"
+        "            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {\n"
+        "                idle = true;\n"
+        "                break;\n"
+        "            }\n"
+        "            AbsoluteTime deadline;\n"
+        "            clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);",
+        "            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin,\n"
+        "            // and no frame given for IdleCloseMs, lets its device session go. The player sends a dfin after every frame: closing\n"
+        "            // at once let the device session go and made the next frame resume it and replay every frame since its sync sample\n"
+        "            // again, up to MaxReplay where the replay was dropped (12-25). The player also opens the next clip's session ahead:\n"
+        "            // a frame given, then nothing for seconds -- its replay keeps the sync sample, so it starts again from that (11-04).\n"
+        "            // Sessions left open are makeRoom's.\n"
+        "            const bool quiet = sessionQuiet(s) && s->finished && !s->pendingFrames;\n"
+        "            // Let a device session go only when the frames since its last sync sample are still kept (replayable): let go\n"
+        "            // without them, the next non-sync frame is handed over dropped, and the player invalidates its decoder (12-25).\n"
+        "            if (quiet && s->replayable && mach_absolute_time() - s->lastInputAt >= idleTicks) {\n"
+        "                idle = true;\n"
+        "                break;\n"
+        "            }\n"
+        "            AbsoluteTime deadline;\n"
+        "            clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);\n"
+        "            if (quiet && s->replayable && s->lastInputAt + idleTicks < deadline)\n"
+        "                deadline = s->lastInputAt + idleTicks;",
+    ),
+    (
+        "            if (finish) replyStatus(s->client, h, 0);\n"
+        "            if (evicted) logEnd(s, \"let go\");\n"
+        "            closeDevice(s);\n"
+        "            IOLockLock(s->lock);\n"
+        "            break;",
+        "            if (finish) replyStatus(s->client, h, 0);\n"
+        "            if (idle) IOLog(\"vt %u idle close (replay %u)\\n\", s->v4l2, s->replayCount);\n"
+        "            if (evicted) logEnd(s, \"let go\");\n"
+        "            closeDevice(s);\n"
+        "            IOLockLock(s->lock);\n"
+        "            if (s->finishWanted) {\n"
+        "                // A dfin that came in while the device session was closing (the handler reads workerRunning under this\n"
+        "                // lock): the worker never reaches answerFinish() again, so answer it here.\n"
+        "                Header f;\n"
+        "                f.type = cc(\"dfin\");\n"
+        "                memcpy(f.uuid, s->uuid, 16);\n"
+        "                f.request = s->finishRequest;\n"
+        "                s->finishWanted = s->draining = false;\n"
+        "                IOLockUnlock(s->lock);\n"
+        "                replyStatus(s->client, f, 0);\n"
+        "                IOLockLock(s->lock);\n"
+        "            }\n"
+        "            break;",
+    ),
+    (
+        "    s->outputStreaming = true;\n"
+        "    s->stopping = false;\n"
+        "    s->workerRunning = true;",
+        "    s->outputStreaming = true;\n"
+        "    // A fresh device session can only start at a sync sample: after VideoToolbox invalidated its old decoder, the\n"
+        "    // player makes a new one in the middle of the stream, and a mid-GOP first frame decodes to nothing (12-25).\n"
+        "    s->resync = true;\n"
+        "    s->stopping = false;\n"
+        "    s->workerRunning = true;",
+    ),
+    (
+        "    if (s->resync) {\n"
+        "        if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {\n"
+        "            handOverDropped(s, frame, false);\n"
+        "            vt_host_frames_in = vt_host_frames_in + 1;\n"
+        "            return 0;\n"
+        "        }",
+        "    if (s->resync) {\n"
+        "        if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {\n"
+        "            IOLog(\"vt %u resync drop %lld (sync %d, idleClosed %d replayable %d replay %u)\\n\",\n"
+        "                  s->v4l2, frame, sync, s->idleClosed, s->replayable, s->replayCount);\n"
+        "            handOverDropped(s, frame, false);\n"
+        "            vt_host_frames_in = vt_host_frames_in + 1;\n"
+        "            return 0;\n"
+        "        }",
+    ),
+    (
+        "            IOLog(\"vt %u again at %lld (%u replayed)\\n\", s->v4l2, frame,\n"
+        "                  sync ? 0 : s->replayCount);\n"
+        "        }\n"
+        "        s->resync = false;\n"
+        "    }",
+        "            IOLog(\"vt %u again at %lld (%u replayed)\\n\", s->v4l2, frame,\n"
+        "                  sync ? 0 : s->replayCount);\n"
+        "        }\n"
+        "        IOLog(\"vt %u resync pass %lld (sync %d, idleClosed %d replay %u)\\n\",\n"
+        "              s->v4l2, frame, sync, s->idleClosed, s->replayCount);\n"
+        "        s->resync = false;\n"
+        "    }",
+    ),
+    (
+        "    case cc(\"dfin\"):\n"
+        "        if (s && s->workerRunning) {\n"
+        "            IOLockLock(s->lock);\n"
+        "            s->finishWanted = true;\n"
+        "            s->finishRequest = h.request;\n"
+        "            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);\n"
+        "            s->pendingAtDeadline = s->pendingFrames;\n"
+        "            IOLockUnlock(s->lock);\n"
+        "            IOLockWakeup(s->lock, &s->events, false);\n"
+        "        } else {",
+        "    case cc(\"dfin\"):\n"
+        "        if (s) {\n"
+        "            IOLockLock(s->lock);\n"
+        "            if (s->workerRunning) {\n"
+        "                s->finishWanted = true;\n"
+        "                s->finishRequest = h.request;\n"
+        "                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);\n"
+        "                s->pendingAtDeadline = s->pendingFrames;\n"
+        "                IOLockUnlock(s->lock);\n"
+        "                IOLockWakeup(s->lock, &s->events, false);\n"
+        "            } else {\n"
+        "                IOLockUnlock(s->lock);\n"
+        "                replyStatus(c, h, 0);\n"
+        "            }\n"
+        "        } else {",
+    ),
+)
+
 WIFI_NET_PATH = "package/WifiNet.cpp"
 WIFI_NET_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     (
@@ -458,7 +597,7 @@ def patch_os4_battmgr_text(rel_path: str, text: str, replacements: tuple[tuple[s
     return updated
 
 
-def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
+def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str, str]:
     vthost_path = device_dir / QCOM_IRIS_VTHOST_PATH
     session_path = device_dir / QCOM_IRIS_SESSION_PATH
     test_path = device_dir / QCOM_IRIS_SESSION_TEST_PATH
@@ -468,29 +607,41 @@ def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]],
         raise PatchError(f"QcomIris IrisSession.c not found at {session_path}")
 
     vthost_text = vthost_path.read_text(encoding="utf-8")
-    if "SurfaceTrapRelease" in vthost_text:
-        return [], "already_present"
+    updated_vthost = vthost_text
+    updates: list[tuple[Path, str]] = []
 
-    updated_vthost = patch_os4_battmgr_text(
-        QCOM_IRIS_VTHOST_PATH, vthost_text, QCOM_IRIS_VTHOST_REPLACEMENTS
-    )
-    updated_session = patch_os4_battmgr_text(
-        QCOM_IRIS_SESSION_PATH,
-        session_path.read_text(encoding="utf-8"),
-        QCOM_IRIS_SESSION_REPLACEMENTS,
-    )
-    updates: list[tuple[Path, str]] = [
-        (vthost_path, updated_vthost),
-        (session_path, updated_session),
-    ]
-    if test_path.is_file():
-        updated_test = patch_os4_battmgr_text(
-            QCOM_IRIS_SESSION_TEST_PATH,
-            test_path.read_text(encoding="utf-8"),
-            QCOM_IRIS_SESSION_TEST_REPLACEMENTS,
+    if "SurfaceTrapRelease" in updated_vthost:
+        pr4_status = "already_present"
+    else:
+        updated_vthost = patch_os4_battmgr_text(
+            QCOM_IRIS_VTHOST_PATH, updated_vthost, QCOM_IRIS_VTHOST_REPLACEMENTS
         )
-        updates.append((test_path, updated_test))
-    return updates, "patched"
+        updated_session = patch_os4_battmgr_text(
+            QCOM_IRIS_SESSION_PATH,
+            session_path.read_text(encoding="utf-8"),
+            QCOM_IRIS_SESSION_REPLACEMENTS,
+        )
+        updates.append((session_path, updated_session))
+        if test_path.is_file():
+            updated_test = patch_os4_battmgr_text(
+                QCOM_IRIS_SESSION_TEST_PATH,
+                test_path.read_text(encoding="utf-8"),
+                QCOM_IRIS_SESSION_TEST_REPLACEMENTS,
+            )
+            updates.append((test_path, updated_test))
+        pr4_status = "patched"
+
+    if "vt %u idle close (replay %u)" in updated_vthost:
+        pr6_status = "already_present"
+    else:
+        updated_vthost = patch_os4_battmgr_text(
+            QCOM_IRIS_VTHOST_PATH, updated_vthost, QCOM_IRIS_PR6_VTHOST_REPLACEMENTS
+        )
+        pr6_status = "patched"
+
+    if updated_vthost != vthost_text:
+        updates.insert(0, (vthost_path, updated_vthost))
+    return updates, pr4_status, pr6_status
 
 
 def prepare_wifi_scan_cache_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
@@ -556,7 +707,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
             rel_path, target.read_text(encoding="utf-8"), replacements
         )
         battmgr_updates.append((target, patched_text))
-    iris_updates, iris_status = prepare_qcom_iris_updates(device_dir)
+    iris_updates, iris_pr4_status, iris_pr6_status = prepare_qcom_iris_updates(device_dir)
     wifi_updates, wifi_status = prepare_wifi_scan_cache_updates(device_dir)
 
     # Validate the patched TOML before writing any file.
@@ -599,7 +750,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         "macos_kernel_args_bytes": kargs_bytes,
         "os4_battmgr_patched": True,
         "aks_screen_lock_disabled": True,
-        "qcom_iris_pr4": iris_status,
+        "qcom_iris_pr4": iris_pr4_status,
+        "qcom_iris_pr6": iris_pr6_status,
         "wifi_scan_cache_updated": wifi_status,
         **geometry,
     }

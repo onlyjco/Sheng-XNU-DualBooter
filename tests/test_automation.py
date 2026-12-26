@@ -63,7 +63,9 @@ enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, Sl
       PdVerified = 0x18};
 """
 
-VTHOST_CPP = "\n\n".join(old for old, _ in patch.QCOM_IRIS_VTHOST_REPLACEMENTS) + "\n"
+VTHOST_CPP = "\n\n".join(
+    old for old, _ in (patch.QCOM_IRIS_VTHOST_REPLACEMENTS + patch.QCOM_IRIS_PR6_VTHOST_REPLACEMENTS)
+) + "\n"
 IRIS_SESSION_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_REPLACEMENTS) + "\n"
 IRIS_SESSION_TEST_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_TEST_REPLACEMENTS) + "\n"
 WIFI_NET_CPP = "\n\n".join(old for old, _ in patch.WIFI_NET_REPLACEMENTS) + "\n"
@@ -141,9 +143,12 @@ class PatchUnixnuShengTests(unittest.TestCase):
                     (device / "package/ShengChargeAuth.c").read_text(encoding="utf-8"),
                 )
                 self.assertEqual(report["qcom_iris_pr4"], "patched")
+                self.assertEqual(report["qcom_iris_pr6"], "patched")
                 vthost = (device / patch.QCOM_IRIS_VTHOST_PATH).read_text(encoding="utf-8")
                 self.assertIn("SurfaceTrapRelease = 4", vthost)
                 self.assertIn("av1LeadingTdLength", vthost)
+                self.assertIn("vt %u idle close (replay %u)", vthost)
+                self.assertIn("s->resync = true;", vthost)
                 iris_c = (device / patch.QCOM_IRIS_SESSION_PATH).read_text(encoding="utf-8")
                 self.assertIn("HFI_PROP_WORST_COMPRESSION_RATIO", iris_c)
                 self.assertIn("HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain", iris_c)
@@ -178,13 +183,13 @@ class PatchUnixnuShengTests(unittest.TestCase):
     def test_qcom_iris_idempotent_skip_and_strict_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             device = make_device(Path(tmp))
-            updates, status = patch.prepare_qcom_iris_updates(device)
-            self.assertEqual(status, "patched")
+            updates, pr4, pr6 = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual((pr4, pr6), ("patched", "patched"))
             self.assertEqual(len(updates), 3)
             for target, text in updates:
                 target.write_text(text, encoding="utf-8", newline="\n")
-            updates2, status2 = patch.prepare_qcom_iris_updates(device)
-            self.assertEqual(status2, "already_present")
+            updates2, pr4_2, pr6_2 = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual((pr4_2, pr6_2), ("already_present", "already_present"))
             self.assertEqual(updates2, [])
 
         with tempfile.TemporaryDirectory() as tmp:

@@ -63,16 +63,26 @@ enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, Sl
       PdVerified = 0x18};
 """
 
+VTHOST_CPP = "\n\n".join(old for old, _ in patch.QCOM_IRIS_VTHOST_REPLACEMENTS) + "\n"
+IRIS_SESSION_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_REPLACEMENTS) + "\n"
+IRIS_SESSION_TEST_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_TEST_REPLACEMENTS) + "\n"
+
 
 def make_device(base: Path) -> Path:
     device = base / "device"
     (device / "drivers/ShengUfs").mkdir(parents=True)
+    (device / "drivers/QcomIris/kernel").mkdir(parents=True)
+    (device / "drivers/QcomIris/src").mkdir(parents=True)
+    (device / "drivers/QcomIris/tests").mkdir(parents=True)
     (device / "package").mkdir(parents=True)
     (device / "board.toml").write_text(BOARD_TOML, encoding="utf-8")
     (device / "drivers/ShengUfs/RootLayout.h").write_text(ROOT_LAYOUT_H, encoding="utf-8")
     (device / "package/ShengBattmgr.h").write_text(BATTMGR_H, encoding="utf-8")
     (device / "package/ShengBattmgr.c").write_text(BATTMGR_C, encoding="utf-8")
     (device / "package/ShengChargeAuth.c").write_text(CHARGE_AUTH_C, encoding="utf-8")
+    (device / patch.QCOM_IRIS_VTHOST_PATH).write_text(VTHOST_CPP, encoding="utf-8")
+    (device / patch.QCOM_IRIS_SESSION_PATH).write_text(IRIS_SESSION_C, encoding="utf-8")
+    (device / patch.QCOM_IRIS_SESSION_TEST_PATH).write_text(IRIS_SESSION_TEST_C, encoding="utf-8")
     return device
 
 
@@ -128,6 +138,37 @@ class PatchUnixnuShengTests(unittest.TestCase):
                     "SlaveAuthentic = 0xa6,",
                     (device / "package/ShengChargeAuth.c").read_text(encoding="utf-8"),
                 )
+                self.assertEqual(report["qcom_iris_pr4"], "patched")
+                vthost = (device / patch.QCOM_IRIS_VTHOST_PATH).read_text(encoding="utf-8")
+                self.assertIn("SurfaceTrapRelease = 4", vthost)
+                self.assertIn("av1LeadingTdLength", vthost)
+                iris_c = (device / patch.QCOM_IRIS_SESSION_PATH).read_text(encoding="utf-8")
+                self.assertIn("HFI_PROP_WORST_COMPRESSION_RATIO", iris_c)
+                self.assertIn("HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain", iris_c)
+                self.assertIn(
+                    "assert(find(out_before, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW) < 0);",
+                    (device / patch.QCOM_IRIS_SESSION_TEST_PATH).read_text(encoding="utf-8"),
+                )
+
+    def test_qcom_iris_idempotent_skip_and_strict_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            updates, status = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual(status, "patched")
+            self.assertEqual(len(updates), 3)
+            for target, text in updates:
+                target.write_text(text, encoding="utf-8", newline="\n")
+            updates2, status2 = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual(status2, "already_present")
+            self.assertEqual(updates2, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            (device / patch.QCOM_IRIS_SESSION_PATH).write_text("// mismatched\n", encoding="utf-8")
+            with self.assertRaises(patch.PatchError):
+                patch.apply_patch(device, 142, data_gib=122)
+            self.assertEqual((device / "board.toml").read_text(encoding="utf-8"), BOARD_TOML)
+            self.assertEqual((device / patch.QCOM_IRIS_VTHOST_PATH).read_text(encoding="utf-8"), VTHOST_CPP)
 
     def test_os4_battmgr_and_kernel_args_idempotent_and_strict(self) -> None:
         # Idempotent reruns of text-level helpers succeed unchanged.

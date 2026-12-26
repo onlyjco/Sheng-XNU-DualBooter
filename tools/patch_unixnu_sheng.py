@@ -10,6 +10,11 @@ Minimal changes:
   * package/ShengBattmgr.h, package/ShengBattmgr.c, package/ShengChargeAuth.c:
     OS4.0.4.0.XNXCNXM battmgr property ID +1 shift (UniXNU-sheng#259):
     0xe4u -> 0xe5u, 0xa5 -> 0xa6, 0xa6 -> 0xa7, 0xa7 -> 0xa8.
+  * drivers/QcomIris/{kernel/VtHost.cpp,src/IrisSession.c,tests/session_host.c}:
+    Backport UniXNU/QcomIris#4 (3944d59434) only — macOS IOSurface trap 4/5
+    release fix, AV1 TD ordering, linear NV12/P010 UBWC stride omission, and
+    AV1 HFI enum/subscription fixes (idempotently skipped if SurfaceTrapRelease
+    is already present upstream).
 
 The [userdata] section name is intentionally kept so the current UniXNU build
 scripts work unchanged; only the partition name used by the XNU driver and the
@@ -70,6 +75,222 @@ OS4_BATTMGR_PATCHES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 "SlaveAuthentic = 0xa6,",
             ),
         ),
+    ),
+)
+
+QCOM_IRIS_VTHOST_PATH = "drivers/QcomIris/kernel/VtHost.cpp"
+QCOM_IRIS_SESSION_PATH = "drivers/QcomIris/src/IrisSession.c"
+QCOM_IRIS_SESSION_TEST_PATH = "drivers/QcomIris/tests/session_host.c"
+
+QCOM_IRIS_VTHOST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "// IOSurface.framework's selectors (IOSurfaceRootUserClient, iPadOS 27 / macOS 27).\n"
+        "enum : uint32_t { SurfaceRelease = 1, SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };",
+        "// IOSurface.framework's selectors & traps (IOSurfaceRootUserClient, iPadOS 27 / macOS 27).\n"
+        "enum : uint32_t { SurfaceRelease = 1, SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23,\n"
+        "                  SurfaceTrapRelease = 4, SurfaceTrapDestroyMap = 5 };",
+    ),
+    (
+        "void releaseSurface(IOUserClient *client, uint32_t id) {\n"
+        "    const uint64_t input = id;\n"
+        "    if (client && id) {\n"
+        "        const IOReturn r = surfaceMethod(client, SurfaceRelease, &input, 1, nullptr, 0, nullptr, 0);\n"
+        "        if (r != kIOReturnSuccess) failed(43, r);\n"
+        "    }\n"
+        "}",
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "IOReturn surfaceTrap(IOUserClient *client, uint32_t index, uint32_t id) {\n"
+        "    IOService *target = nullptr;\n"
+        "    IOExternalTrap *trap = client ? client->getTargetAndTrapForIndex(&target, index) : nullptr;\n"
+        "    if (!trap || !target || !trap->func) return kIOReturnUnsupported;\n"
+        "    IOTrap func = trap->func;\n"
+        "    return (target->*func)(reinterpret_cast<void *>(uintptr_t(id)), nullptr, nullptr, nullptr, nullptr, nullptr);\n"
+        "}\n"
+        "#endif\n"
+        "\n"
+        "void releaseSurface(IOUserClient *client, uint32_t id) {\n"
+        "    if (client && id) {\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "        // Matches macOS 27 IOSurfaceClientRelease: IOConnectTrap1(4, id) then IOConnectTrap1(5, id).\n"
+        "        IOReturn r = surfaceTrap(client, SurfaceTrapRelease, id);\n"
+        "        if (r == kIOReturnSuccess) r = surfaceTrap(client, SurfaceTrapDestroyMap, id);\n"
+        "#else\n"
+        "        const uint64_t input = id;\n"
+        "        const IOReturn r = surfaceMethod(client, SurfaceRelease, &input, 1, nullptr, 0, nullptr, 0);\n"
+        "#endif\n"
+        "        if (r != kIOReturnSuccess) failed(43, r);\n"
+        "    }\n"
+        "}",
+    ),
+    (
+        "        if (obuType == 1u) return true;   // OBU_SEQUENCE_HEADER\n"
+        "        if (!hasSize) return false;\n"
+        "        uint64_t obuSize = 0;\n"
+        "        bool done = false;\n"
+        "        for (unsigned k = 0; k < 5 && off < size; ++k) {\n"
+        "            const uint8_t b = p[off++];\n"
+        "            obuSize |= uint64_t(b & 0x7fu) << (7u * k);\n"
+        "            if ((b & 0x80u) == 0) { done = true; break; }\n"
+        "        }\n"
+        "        if (!done || obuSize > uint64_t(size - off)) return false;\n"
+        "        off += uint32_t(obuSize);\n"
+        "    }\n"
+        "    return false;\n"
+        "}",
+        "        if (obuType == 1u) return true;   // OBU_SEQUENCE_HEADER\n"
+        "        if (obuType == 3u || obuType == 6u) return false;   // frame header / frame precedes no seq header\n"
+        "        if (!hasSize) return false;\n"
+        "        uint64_t obuSize = 0;\n"
+        "        bool done = false;\n"
+        "        for (unsigned k = 0; k < 5 && off < size; ++k) {\n"
+        "            const uint8_t b = p[off++];\n"
+        "            obuSize |= uint64_t(b & 0x7fu) << (7u * k);\n"
+        "            if ((b & 0x80u) == 0) { done = true; break; }\n"
+        "        }\n"
+        "        if (!done || obuSize > uint64_t(size - off)) return false;\n"
+        "        off += uint32_t(obuSize);\n"
+        "    }\n"
+        "    return false;\n"
+        "}\n"
+        "\n"
+        "// If an AV1 sample begins with an OBU_TEMPORAL_DELIMITER (type 2), return its byte length so\n"
+        "// av1C configOBU can be inserted immediately after it (preserving canonical TU ordering).\n"
+        "uint32_t av1LeadingTdLength(const uint8_t *p, uint32_t size) {\n"
+        "    if (size < 2u || (p[0] & 0x80u) || ((p[0] >> 3) & 0x0fu) != 2u) return 0;\n"
+        "    uint32_t off = 1u;\n"
+        "    if (p[0] & 0x04u) {\n"
+        "        if (off >= size) return 0;\n"
+        "        ++off;\n"
+        "    }\n"
+        "    if ((p[0] & 0x02u) == 0u) return 0;\n"
+        "    uint64_t obuSize = 0;\n"
+        "    bool done = false;\n"
+        "    for (unsigned k = 0; k < 5 && off < size; ++k) {\n"
+        "        const uint8_t b = p[off++];\n"
+        "        obuSize |= uint64_t(b & 0x7fu) << (7u * k);\n"
+        "        if ((b & 0x80u) == 0u) { done = true; break; }\n"
+        "    }\n"
+        "    if (!done || obuSize > uint64_t(size - off)) return 0;\n"
+        "    return off + uint32_t(obuSize);\n"
+        "}",
+    ),
+    (
+        "    const uint8_t start[4] = {0, 0, 0, 1};\n"
+        "    if (!s->parametersSent) {\n"
+        "        const bool skipDupSeq = s->codec == cc(\"av01\") && s->parameterSetsSize &&\n"
+        "                                av1HasSequenceHeader(sdat.body, sdat.size);\n"
+        "        if (s->parameterSetsSize && !skipDupSeq) {\n"
+        "            memcpy(bytes, s->parameterSets, s->parameterSetsSize);\n"
+        "            at = s->parameterSetsSize;\n"
+        "        }\n"
+        "        s->parametersSent = true;\n"
+        "    }\n"
+        "    const uint32_t prefix = at;\n"
+        "    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;\n"
+        "    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).\n"
+        "    uint8_t tid = 0;\n"
+        "    bool vcl = !hevcSession(s);\n"
+        "    if (s->nalLength == 0) {\n"
+        "        if (at + sdat.size <= capacity) {\n"
+        "            memcpy(bytes + at, sdat.body, sdat.size);\n"
+        "            at += sdat.size;\n"
+        "        } else failed(7, int32_t(sdat.size));",
+        "    const uint8_t start[4] = {0, 0, 0, 1};\n"
+        "    uint32_t bodyOff = 0;\n"
+        "    if (!s->parametersSent) {\n"
+        "        const bool isAv1 = s->codec == cc(\"av01\");\n"
+        "        const bool skipDupSeq = isAv1 && s->parameterSetsSize &&\n"
+        "                                av1HasSequenceHeader(sdat.body, sdat.size);\n"
+        "        if (s->parameterSetsSize && !skipDupSeq) {\n"
+        "            const uint32_t tdLen = isAv1 ? av1LeadingTdLength(sdat.body, sdat.size) : 0;\n"
+        "            if (tdLen && tdLen <= capacity) {\n"
+        "                memcpy(bytes, sdat.body, tdLen);\n"
+        "                at = tdLen;\n"
+        "                bodyOff = tdLen;\n"
+        "            }\n"
+        "            if (at + s->parameterSetsSize <= capacity) {\n"
+        "                memcpy(bytes + at, s->parameterSets, s->parameterSetsSize);\n"
+        "                at += s->parameterSetsSize;\n"
+        "            }\n"
+        "        }\n"
+        "        s->parametersSent = true;\n"
+        "    }\n"
+        "    const uint32_t prefix = at;\n"
+        "    const uint8_t *p = sdat.body + bodyOff, *end = sdat.body + sdat.size;\n"
+        "    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).\n"
+        "    uint8_t tid = 0;\n"
+        "    bool vcl = !hevcSession(s);\n"
+        "    if (s->nalLength == 0) {\n"
+        "        const uint32_t rem = sdat.size - bodyOff;\n"
+        "        if (at + rem <= capacity) {\n"
+        "            memcpy(bytes + at, sdat.body + bodyOff, rem);\n"
+        "            at += rem;\n"
+        "        } else failed(7, int32_t(rem));",
+    ),
+)
+
+QCOM_IRIS_SESSION_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "    case HFI_PROP_AV1_FILM_GRAIN_PRESENT:\n"
+        "        s->src_subcr.film_grain = cap_value(s, QcomIrisCapFilmGrain);\n"
+        "        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32, s->src_subcr.film_grain);\n"
+        "    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED:\n"
+        "        s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);\n"
+        "        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32, s->src_subcr.super_block);",
+        "    case HFI_PROP_AV1_FILM_GRAIN_PRESENT:\n"
+        "        s->src_subcr.film_grain = cap_value(s, QcomIrisCapFilmGrain);\n"
+        "        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain);\n"
+        "    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED:\n"
+        "        s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);\n"
+        "        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.super_block);",
+    ),
+    (
+        "    case HFI_PROP_UBWC_STRIDE_SCANLINE: {\n"
+        "        if (s->encoder || s->codec != QcomIrisCodecAv1) return 0;   /* AV1 decoder only */\n"
+        "        const bool p010 = (s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10);\n"
+        "        uint32_t y_stride, y_scan, uv_stride, uv_scan;\n"
+        "        if (p010) {\n"
+        "            y_stride = ALIGN_UP(ALIGN_UP(s->dst_width, 192u) * 4u / 3u, 256u);\n"
+        "            y_scan = ALIGN_UP(s->dst_height, 16u);\n"
+        "            uv_stride = y_stride;\n"
+        "            uv_scan = ALIGN_UP((s->dst_height + 1u) >> 1, 16u);\n"
+        "        } else {\n"
+        "            y_stride = ALIGN_UP(s->dst_width, 128u);\n"
+        "            y_scan = ALIGN_UP(s->dst_height, 32u);\n"
+        "            uv_stride = y_stride;\n"
+        "            uv_scan = ALIGN_UP((s->dst_height + 1u) >> 1, 32u);\n"
+        "        }\n"
+        "        uint32_t payload[2] = {(y_stride << 16) | y_scan, (uv_stride << 16) | uv_scan};\n"
+        "        return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);\n"
+        "    }",
+        "    case HFI_PROP_UBWC_STRIDE_SCANLINE:\n"
+        "        /* iris_hfi_gen2_set_ubwc_stride_scanline: only sent for compressed UBWC output formats (QC08C/QC10C, 4x u32\n"
+        "         * HFI_PAYLOAD_U32_ARRAY including metadata planes). QcomIris outputs linear NV12/P010 only, so omit it. */\n"
+        "        return 0;",
+    ),
+    (
+        "static const uint32_t dec_sub_out_avc[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_CABAC_SESSION};\n"
+        "static const uint32_t dec_sub_out_other[] = {HFI_PROP_PICTURE_TYPE};",
+        "static const uint32_t dec_sub_out_avc[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_CABAC_SESSION};\n"
+        "static const uint32_t dec_sub_out_av1[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_WORST_COMPRESSION_RATIO, HFI_PROP_WORST_COMPLEXITY_FACTOR};\n"
+        "static const uint32_t dec_sub_out_other[] = {HFI_PROP_PICTURE_TYPE};",
+    ),
+    (
+        "    if (input) {list = dec_sub_in; n = COUNT(dec_sub_in);}\n"
+        "    else if (s->codec == QcomIrisCodecH264) {list = dec_sub_out_avc; n = COUNT(dec_sub_out_avc);}\n"
+        "    else {list = dec_sub_out_other; n = COUNT(dec_sub_out_other);}",
+        "    if (input) {list = dec_sub_in; n = COUNT(dec_sub_in);}\n"
+        "    else if (s->codec == QcomIrisCodecH264) {list = dec_sub_out_avc; n = COUNT(dec_sub_out_avc);}\n"
+        "    else if (s->codec == QcomIrisCodecAv1) {list = dec_sub_out_av1; n = COUNT(dec_sub_out_av1);}\n"
+        "    else {list = dec_sub_out_other; n = COUNT(dec_sub_out_other);}",
+    ),
+)
+
+QCOM_IRIS_SESSION_TEST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "        assert(find(out_before, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW) >= 0);",
+        "        /* Linear NV12/P010 output must not send HFI_PROP_UBWC_STRIDE_SCANLINE. */\n"
+        "        assert(find(out_before, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW) < 0);",
     ),
 )
 
@@ -216,6 +437,41 @@ def patch_os4_battmgr_text(rel_path: str, text: str, replacements: tuple[tuple[s
     return updated
 
 
+def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
+    vthost_path = device_dir / QCOM_IRIS_VTHOST_PATH
+    session_path = device_dir / QCOM_IRIS_SESSION_PATH
+    test_path = device_dir / QCOM_IRIS_SESSION_TEST_PATH
+    if not vthost_path.is_file():
+        raise PatchError(f"QcomIris VtHost.cpp not found at {vthost_path}")
+    if not session_path.is_file():
+        raise PatchError(f"QcomIris IrisSession.c not found at {session_path}")
+
+    vthost_text = vthost_path.read_text(encoding="utf-8")
+    if "SurfaceTrapRelease" in vthost_text:
+        return [], "already_present"
+
+    updated_vthost = patch_os4_battmgr_text(
+        QCOM_IRIS_VTHOST_PATH, vthost_text, QCOM_IRIS_VTHOST_REPLACEMENTS
+    )
+    updated_session = patch_os4_battmgr_text(
+        QCOM_IRIS_SESSION_PATH,
+        session_path.read_text(encoding="utf-8"),
+        QCOM_IRIS_SESSION_REPLACEMENTS,
+    )
+    updates: list[tuple[Path, str]] = [
+        (vthost_path, updated_vthost),
+        (session_path, updated_session),
+    ]
+    if test_path.is_file():
+        updated_test = patch_os4_battmgr_text(
+            QCOM_IRIS_SESSION_TEST_PATH,
+            test_path.read_text(encoding="utf-8"),
+            QCOM_IRIS_SESSION_TEST_REPLACEMENTS,
+        )
+        updates.append((test_path, updated_test))
+    return updates, "patched"
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -268,6 +524,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
             rel_path, target.read_text(encoding="utf-8"), replacements
         )
         battmgr_updates.append((target, patched_text))
+    iris_updates, iris_status = prepare_qcom_iris_updates(device_dir)
 
     # Validate the patched TOML before writing any file.
     try:
@@ -309,12 +566,15 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         "macos_kernel_args_bytes": kargs_bytes,
         "os4_battmgr_patched": True,
         "aks_screen_lock_disabled": True,
+        "qcom_iris_pr4": iris_status,
         **geometry,
     }
 
     root_layout_path.write_text(root_text, encoding="utf-8", newline="\n")
     board_path.write_text(board_text, encoding="utf-8", newline="\n")
     for target, patched_text in battmgr_updates:
+        target.write_text(patched_text, encoding="utf-8", newline="\n")
+    for target, patched_text in iris_updates:
         target.write_text(patched_text, encoding="utf-8", newline="\n")
 
     if output is not None:

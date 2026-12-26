@@ -15,6 +15,11 @@ Minimal changes:
     release fix, AV1 TD ordering, linear NV12/P010 UBWC stride omission, and
     AV1 HFI enum/subscription fixes (idempotently skipped if SurfaceTrapRelease
     is already present upstream).
+  * package/WifiNet.cpp:
+    Emit APPLE80211_M_SCAN_CACHE_UPDATED (kEvScanCacheUpdated = 15) when
+    kScanResult iteration finishes with results (gScanCursor > 0), fixing
+    macOS 27.3 locationd CWScanCacheDidUpdateNotification (idempotently
+    skipped if kEvScanCacheUpdated is already present upstream).
 
 The [userdata] section name is intentionally kept so the current UniXNU build
 scripts work unchanged; only the partition name used by the XNU driver and the
@@ -294,6 +299,22 @@ QCOM_IRIS_SESSION_TEST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+WIFI_NET_PATH = "package/WifiNet.cpp"
+WIFI_NET_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };",
+        "enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };",
+    ),
+    (
+        '  if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);',
+        '  if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);',
+    ),
+    (
+        "      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record",
+        "      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { const bool hadResults = gScanCursor > 0; gScanCursor = 0; if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0); return EIO; }   // after the last record",
+    ),
+)
+
 
 class PatchError(RuntimeError):
     pass
@@ -472,6 +493,17 @@ def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]],
     return updates, "patched"
 
 
+def prepare_wifi_scan_cache_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
+    wifi_path = device_dir / WIFI_NET_PATH
+    if not wifi_path.is_file():
+        raise PatchError(f"WifiNet.cpp not found at {wifi_path}")
+    text = wifi_path.read_text(encoding="utf-8")
+    if "kEvScanCacheUpdated" in text:
+        return [], "already_present"
+    updated = patch_os4_battmgr_text(WIFI_NET_PATH, text, WIFI_NET_REPLACEMENTS)
+    return [(wifi_path, updated)], "patched"
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -525,6 +557,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         )
         battmgr_updates.append((target, patched_text))
     iris_updates, iris_status = prepare_qcom_iris_updates(device_dir)
+    wifi_updates, wifi_status = prepare_wifi_scan_cache_updates(device_dir)
 
     # Validate the patched TOML before writing any file.
     try:
@@ -567,6 +600,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         "os4_battmgr_patched": True,
         "aks_screen_lock_disabled": True,
         "qcom_iris_pr4": iris_status,
+        "wifi_scan_cache_updated": wifi_status,
         **geometry,
     }
 
@@ -575,6 +609,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     for target, patched_text in battmgr_updates:
         target.write_text(patched_text, encoding="utf-8", newline="\n")
     for target, patched_text in iris_updates:
+        target.write_text(patched_text, encoding="utf-8", newline="\n")
+    for target, patched_text in wifi_updates:
         target.write_text(patched_text, encoding="utf-8", newline="\n")
 
     if output is not None:

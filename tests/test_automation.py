@@ -66,6 +66,7 @@ enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, Sl
 VTHOST_CPP = "\n\n".join(old for old, _ in patch.QCOM_IRIS_VTHOST_REPLACEMENTS) + "\n"
 IRIS_SESSION_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_REPLACEMENTS) + "\n"
 IRIS_SESSION_TEST_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_TEST_REPLACEMENTS) + "\n"
+WIFI_NET_CPP = "\n\n".join(old for old, _ in patch.WIFI_NET_REPLACEMENTS) + "\n"
 
 
 def make_device(base: Path) -> Path:
@@ -83,6 +84,7 @@ def make_device(base: Path) -> Path:
     (device / patch.QCOM_IRIS_VTHOST_PATH).write_text(VTHOST_CPP, encoding="utf-8")
     (device / patch.QCOM_IRIS_SESSION_PATH).write_text(IRIS_SESSION_C, encoding="utf-8")
     (device / patch.QCOM_IRIS_SESSION_TEST_PATH).write_text(IRIS_SESSION_TEST_C, encoding="utf-8")
+    (device / patch.WIFI_NET_PATH).write_text(WIFI_NET_CPP, encoding="utf-8")
     return device
 
 
@@ -149,6 +151,29 @@ class PatchUnixnuShengTests(unittest.TestCase):
                     "assert(find(out_before, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW) < 0);",
                     (device / patch.QCOM_IRIS_SESSION_TEST_PATH).read_text(encoding="utf-8"),
                 )
+                self.assertEqual(report["wifi_scan_cache_updated"], "patched")
+                wifi_cpp = (device / patch.WIFI_NET_PATH).read_text(encoding="utf-8")
+                self.assertIn("kEvScanDone = 10, kEvScanCacheUpdated = 15", wifi_cpp)
+                self.assertIn("(code != kEvScanDone && code != kEvScanCacheUpdated) || error", wifi_cpp)
+                self.assertIn("if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0);", wifi_cpp)
+
+    def test_wifi_scan_cache_idempotent_skip_and_strict_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            updates, status = patch.prepare_wifi_scan_cache_updates(device)
+            self.assertEqual(status, "patched")
+            self.assertEqual(len(updates), 1)
+            updates[0][0].write_text(updates[0][1], encoding="utf-8", newline="\n")
+            updates2, status2 = patch.prepare_wifi_scan_cache_updates(device)
+            self.assertEqual(status2, "already_present")
+            self.assertEqual(updates2, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            (device / patch.WIFI_NET_PATH).write_text("// mismatched\n", encoding="utf-8")
+            with self.assertRaises(patch.PatchError):
+                patch.apply_patch(device, 142, data_gib=122)
+            self.assertEqual((device / "board.toml").read_text(encoding="utf-8"), BOARD_TOML)
 
     def test_qcom_iris_idempotent_skip_and_strict_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

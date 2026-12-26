@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Patch a fresh UniXNU-sheng checkout for a macOS storage on a GPT 'unixnu' partition.
+"""Patch a fresh UniXNU-sheng checkout for macOS dual-boot on a GPT 'unixnu' partition.
 
 Minimal changes:
   * drivers/ShengUfs/RootLayout.h: GPT partition name "userdata" -> "unixnu".
   * board.toml: [userdata] first_lba/last_lba -> the new unixnu partition geometry
-    (same arithmetic as UniXNU/scripts/dual_sys/gpt.py split), and data_gib ->
-    the selected Data seed size.
+    (same arithmetic as UniXNU/scripts/dual_sys/gpt.py split), data_gib ->
+    the selected Data seed size, and macOS 27.3 kernel_args adds
+    "aks-screen-lock=0" after "aks-keybag=1" (< 1000 bytes UTF-8).
+  * package/ShengBattmgr.h, package/ShengBattmgr.c, package/ShengChargeAuth.c:
+    OS4.0.4.0.XNXCNXM battmgr property ID +1 shift (UniXNU-sheng#259):
+    0xe4u -> 0xe5u, 0xa5 -> 0xa6, 0xa6 -> 0xa7, 0xa7 -> 0xa8.
 
 The [userdata] section name is intentionally kept so the current UniXNU build
 scripts work unchanged; only the partition name used by the XNU driver and the
@@ -26,10 +30,83 @@ GIB = 1 << 30
 ROOT_RESERVE_GIB = 20
 MIN_PARTITION_GIB = 64
 MIN_DATA_GIB = 8
+MAX_KERNEL_ARGS_BYTES = 1000
+
+MACOS_PROFILE = "macos-27.3-26C5035r"
+MACOS_PAYLOAD_SECTION = ("os_overrides", MACOS_PROFILE, "payload")
+
+OS4_BATTMGR_PATCHES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "package/ShengBattmgr.h",
+        (
+            (
+                "#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u",
+                "#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe5u",
+            ),
+        ),
+    ),
+    (
+        "package/ShengBattmgr.c",
+        (
+            (
+                "[BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},",
+                "[BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},",
+            ),
+            (
+                "[BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},",
+                "[BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa8, 0},",
+            ),
+            (
+                "[BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},",
+                "[BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 1},",
+            ),
+        ),
+    ),
+    (
+        "package/ShengChargeAuth.c",
+        (
+            (
+                "SlaveAuthentic = 0xa5,",
+                "SlaveAuthentic = 0xa6,",
+            ),
+        ),
+    ),
+)
 
 
 class PatchError(RuntimeError):
     pass
+
+
+def replace_exact_once(text: str, old: str, new: str, label: str) -> str:
+    old_count = text.count(old)
+    new_count = text.count(new)
+    if new_count == 1 and old_count == new.count(old):
+        return text  # idempotent rerun
+    if old_count == 1 and new_count == 0:
+        return text.replace(old, new, 1)
+    raise PatchError(
+        f"{label}: expected exact single match for {old!r} "
+        f"(found old={old_count}, new={new_count})"
+    )
+
+
+def _parse_section_path(line: str) -> tuple[str, ...] | None:
+    stripped = line.strip()
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    try:
+        table = tomllib.loads(stripped + "\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    cur: object = table
+    while isinstance(cur, dict) and len(cur) == 1:
+        key, cur = next(iter(cur.items()))
+        path.append(key)
+    if not path or not isinstance(cur, dict) or cur:
+        return None
+    return tuple(path)
 
 
 def compute_geometry(userdata: dict, partition_gib: int) -> dict:
@@ -73,20 +150,17 @@ def compute_geometry(userdata: dict, partition_gib: int) -> dict:
 
 def patch_board_text(text: str, first_lba: int, last_lba: int, data_gib: int) -> str:
     lines = text.splitlines(keepends=True)
-    section = None
-    seen_first = seen_last = seen_data = 0
+    section: tuple[str, ...] | None = None
+    seen_first = seen_last = seen_data = seen_macos_kargs = 0
     out: list[str] = []
 
     for raw in lines:
         newline = "\n" if raw.endswith("\n") else ""
         body = raw[:-1] if raw.endswith("\n") else raw
-        stripped = body.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            header = stripped[1:-1].strip()
-            if len(header) >= 2 and header[0] == '"' and header[-1] == '"' and header.count('"') == 2:
-                header = header[1:-1]
-            section = header
-        if section == "userdata":
+        parsed_section = _parse_section_path(body)
+        if parsed_section is not None:
+            section = parsed_section
+        if section == ("userdata",):
             match = re.match(r'^(\s*)"?first_lba"?\s*=\s*\d+(.*)$', body)
             if match:
                 body = f'{match.group(1)}"first_lba" = {first_lba}{match.group(2)}'
@@ -96,6 +170,15 @@ def patch_board_text(text: str, first_lba: int, last_lba: int, data_gib: int) ->
                 if match:
                     body = f'{match.group(1)}"last_lba" = {last_lba}{match.group(2)}'
                     seen_last += 1
+        elif section == MACOS_PAYLOAD_SECTION:
+            if re.match(r'^\s*"?kernel_args"?\s*=\s*\[', body):
+                body = replace_exact_once(
+                    body,
+                    '"aks-keybag=1"',
+                    '"aks-keybag=1", "aks-screen-lock=0"',
+                    f"board.toml [{'.'.join(MACOS_PAYLOAD_SECTION)}] kernel_args",
+                )
+                seen_macos_kargs += 1
         match = re.match(r'^(\s*)"?data_gib"?\s*=\s*\d+(.*)$', body)
         if match:
             body = f'{match.group(1)}"data_gib" = {data_gib}{match.group(2)}'
@@ -109,19 +192,28 @@ def patch_board_text(text: str, first_lba: int, last_lba: int, data_gib: int) ->
         )
     if seen_data < 1:
         raise PatchError("board.toml: no data_gib entries found to update")
+    if seen_macos_kargs != 1:
+        raise PatchError(
+            f"board.toml: expected one kernel_args entry in [{'.'.join(MACOS_PAYLOAD_SECTION)}], "
+            f"found {seen_macos_kargs}"
+        )
     return "".join(out)
 
 
 def patch_root_layout_text(text: str) -> str:
-    old = 'static const char wanted[] = "userdata";'
-    new = 'static const char wanted[] = "unixnu";'
-    if text.count(old) == 1:
-        return text.replace(old, new, 1)
-    if text.count(new) == 1 and old not in text:
-        return text  # idempotent rerun on an already patched tree
-    raise PatchError(
-        'RootLayout.h: expected exactly one `static const char wanted[] = "userdata";` line'
+    return replace_exact_once(
+        text,
+        'static const char wanted[] = "userdata";',
+        'static const char wanted[] = "unixnu";',
+        "RootLayout.h",
     )
+
+
+def patch_os4_battmgr_text(rel_path: str, text: str, replacements: tuple[tuple[str, str], ...]) -> str:
+    updated = text
+    for old, new in replacements:
+        updated = replace_exact_once(updated, old, new, rel_path)
+    return updated
 
 
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
@@ -133,9 +225,13 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         raise PatchError(f"board.toml not found under {device_dir}")
     if not root_layout_path.is_file():
         raise PatchError(f"ShengUfs RootLayout.h not found at {root_layout_path}")
+    for rel_path, _ in OS4_BATTMGR_PATCHES:
+        target = device_dir / rel_path
+        if not target.is_file():
+            raise PatchError(f"required file not found at {target}")
 
     try:
-        board = tomllib.loads(board_path.read_text())
+        board = tomllib.loads(board_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise PatchError(f"cannot parse {board_path}: {exc}") from exc
     userdata = board.get("userdata")
@@ -159,14 +255,21 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         )
 
     board_text = patch_board_text(
-        board_path.read_text(),
+        board_path.read_text(encoding="utf-8"),
         geometry["unixnu_first_lba"],
         geometry["unixnu_last_lba"],
         data_gib,
     )
-    root_text = patch_root_layout_text(root_layout_path.read_text())
+    root_text = patch_root_layout_text(root_layout_path.read_text(encoding="utf-8"))
+    battmgr_updates: list[tuple[Path, str]] = []
+    for rel_path, replacements in OS4_BATTMGR_PATCHES:
+        target = device_dir / rel_path
+        patched_text = patch_os4_battmgr_text(
+            rel_path, target.read_text(encoding="utf-8"), replacements
+        )
+        battmgr_updates.append((target, patched_text))
 
-    # Validate the patched TOML before writing either file.
+    # Validate the patched TOML before writing any file.
     try:
         patched = tomllib.loads(board_text)
     except tomllib.TOMLDecodeError as exc:
@@ -178,21 +281,41 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     value = patched.get("payload", {}).get("runtime", {}).get("data_gib")
     if value is not None and value != data_gib:
         raise PatchError("patched board.toml data_gib validation failed")
-    macos = patched.get("os_overrides", {}).get("macos-27.3-26C5035r", {})
+    macos = patched.get("os_overrides", {}).get(MACOS_PROFILE, {})
     value = macos.get("payload", {}).get("runtime", {}).get("data_gib")
     if value is not None and value != data_gib:
         raise PatchError("patched macOS data_gib validation failed")
+
+    macos_kargs = macos.get("payload", {}).get("kernel_args")
+    if not isinstance(macos_kargs, list) or not all(isinstance(x, str) for x in macos_kargs):
+        raise PatchError("patched macOS kernel_args validation failed")
+    if "aks-keybag=1" not in macos_kargs or "aks-screen-lock=0" not in macos_kargs:
+        raise PatchError("patched macOS kernel_args missing aks-keybag=1 or aks-screen-lock=0")
+    if "aks-data-identity=1" not in macos_kargs:
+        raise PatchError("patched macOS kernel_args missing aks-data-identity=1")
+    if "data-reset=1" in macos_kargs or "aks-data-identity=2" in macos_kargs:
+        raise PatchError("patched macOS kernel_args must not enable data-reset or aks-data-identity=2")
+    kargs_bytes = len(" ".join(macos_kargs).encode("utf-8"))
+    if kargs_bytes >= MAX_KERNEL_ARGS_BYTES:
+        raise PatchError(
+            f"patched macOS kernel_args length {kargs_bytes} bytes must be < {MAX_KERNEL_ARGS_BYTES}"
+        )
 
     # Check GitHub output format early too.
     report = {
         "device_dir": str(device_dir),
         "partition_gib": partition_gib,
         "data_gib": data_gib,
+        "macos_kernel_args_bytes": kargs_bytes,
+        "os4_battmgr_patched": True,
+        "aks_screen_lock_disabled": True,
         **geometry,
     }
 
-    root_layout_path.write_text(root_text)
-    board_path.write_text(board_text)
+    root_layout_path.write_text(root_text, encoding="utf-8", newline="\n")
+    board_path.write_text(board_text, encoding="utf-8", newline="\n")
+    for target, patched_text in battmgr_updates:
+        target.write_text(patched_text, encoding="utf-8", newline="\n")
 
     if output is not None:
         output.append(report)

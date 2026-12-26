@@ -29,6 +29,9 @@ name = "sheng"
 [payload.runtime]
 data_gib = 215
 
+["os_overrides"."macos-27.3-26C5035r"."payload"]
+"kernel_args" = ["debug=0x14e", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "fingerprint=1"]
+
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 # keep this comment
 "data_gib" = 210
@@ -43,12 +46,33 @@ static bool findRootLayout (RootLayout *layout, const char **why)
 }
 """
 
+BATTMGR_H = """\
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+"""
+
+BATTMGR_C = """\
+static const struct {uint8_t opcode, property, slow;} kFields[] = {
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+};
+"""
+
+CHARGE_AUTH_C = """\
+enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
+      PdVerified = 0x18};
+"""
+
 
 def make_device(base: Path) -> Path:
     device = base / "device"
     (device / "drivers/ShengUfs").mkdir(parents=True)
-    (device / "board.toml").write_text(BOARD_TOML)
-    (device / "drivers/ShengUfs/RootLayout.h").write_text(ROOT_LAYOUT_H)
+    (device / "package").mkdir(parents=True)
+    (device / "board.toml").write_text(BOARD_TOML, encoding="utf-8")
+    (device / "drivers/ShengUfs/RootLayout.h").write_text(ROOT_LAYOUT_H, encoding="utf-8")
+    (device / "package/ShengBattmgr.h").write_text(BATTMGR_H, encoding="utf-8")
+    (device / "package/ShengBattmgr.c").write_text(BATTMGR_C, encoding="utf-8")
+    (device / "package/ShengChargeAuth.c").write_text(CHARGE_AUTH_C, encoding="utf-8")
     return device
 
 
@@ -82,9 +106,65 @@ class PatchUnixnuShengTests(unittest.TestCase):
                 self.assertEqual(macos["data_gib"], gib - 20)
                 self.assertEqual(board["board"]["name"], "sheng")
 
-                header = (device / "drivers/ShengUfs/RootLayout.h").read_text()
+                header = (device / "drivers/ShengUfs/RootLayout.h").read_text(encoding="utf-8")
                 self.assertIn('static const char wanted[] = "unixnu";', header)
                 self.assertNotIn('static const char wanted[] = "userdata";', header)
+
+                kargs = board["os_overrides"]["macos-27.3-26C5035r"]["payload"]["kernel_args"]
+                self.assertIn("aks-keybag=1", kargs)
+                self.assertIn("aks-screen-lock=0", kargs)
+                self.assertIn("aks-data-identity=1", kargs)
+                self.assertLess(len(" ".join(kargs).encode("utf-8")), 1000)
+
+                self.assertIn(
+                    "#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe5u",
+                    (device / "package/ShengBattmgr.h").read_text(encoding="utf-8"),
+                )
+                bm_c = (device / "package/ShengBattmgr.c").read_text(encoding="utf-8")
+                self.assertIn("[BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},", bm_c)
+                self.assertIn("[BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa8, 0},", bm_c)
+                self.assertIn("[BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 1},", bm_c)
+                self.assertIn(
+                    "SlaveAuthentic = 0xa6,",
+                    (device / "package/ShengChargeAuth.c").read_text(encoding="utf-8"),
+                )
+
+    def test_os4_battmgr_and_kernel_args_idempotent_and_strict(self) -> None:
+        # Idempotent reruns of text-level helpers succeed unchanged.
+        for rel_path, replacements in patch.OS4_BATTMGR_PATCHES:
+            sample = {
+                "package/ShengBattmgr.h": BATTMGR_H,
+                "package/ShengBattmgr.c": BATTMGR_C,
+                "package/ShengChargeAuth.c": CHARGE_AUTH_C,
+            }[rel_path]
+            once = patch.patch_os4_battmgr_text(rel_path, sample, replacements)
+            twice = patch.patch_os4_battmgr_text(rel_path, once, replacements)
+            self.assertEqual(once, twice)
+
+        board_once = patch.patch_board_text(BOARD_TOML, 26782464, 64006911, 122)
+        board_twice = patch.patch_board_text(board_once, 26782464, 64006911, 122)
+        self.assertEqual(board_once, board_twice)
+
+        # Missing expected upstream pattern must fail without modifying any file.
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            (device / "package/ShengBattmgr.h").write_text("#define OTHER 1\n", encoding="utf-8")
+            with self.assertRaises(patch.PatchError):
+                patch.apply_patch(device, 142, data_gib=122)
+            self.assertEqual((device / "board.toml").read_text(encoding="utf-8"), BOARD_TOML)
+            self.assertEqual((device / "drivers/ShengUfs/RootLayout.h").read_text(encoding="utf-8"), ROOT_LAYOUT_H)
+
+        # Exceeding 1000 bytes on macOS kernel_args must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            padded = " ".join(f'"arg{i}=1234567890",' for i in range(60))
+            huge_board = BOARD_TOML.replace(
+                '"aks-keybag=1"',
+                f'{padded} "aks-keybag=1"',
+            )
+            (device / "board.toml").write_text(huge_board, encoding="utf-8")
+            with self.assertRaises(patch.PatchError):
+                patch.apply_patch(device, 142, data_gib=122)
 
     def test_explicit_data_gib(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -57,9 +57,9 @@ on:
         type: string
         default: ""
       runner:
-        description: "macOS GitHub runner label (fallback to macos-15 when macos-26 queue is saturated)"
+        description: "macOS GitHub runner label (fallback to macos-26-intel or macos-15 when macos-26 arm64 queue is saturated)"
         type: choice
-        options: ["macos-26", "macos-15"]
+        options: ["macos-26", "macos-26-intel", "macos-15", "macos-15-intel"]
         default: "macos-26"
 
 permissions:

@@ -5,23 +5,23 @@ Minimal changes:
   * drivers/ShengUfs/RootLayout.h: GPT partition name "userdata" -> "unixnu".
   * board.toml: [userdata] first_lba/last_lba -> the new unixnu partition geometry
     (same arithmetic as UniXNU/scripts/dual_sys/gpt.py split), data_gib ->
-    the selected Data seed size, and macOS 27.3 kernel_args adds
-    "aks-screen-lock=0" after "aks-keybag=1" (< 1000 bytes UTF-8).
+    the selected Data seed size, keeping default macOS kernel_args (including
+    aks-data-identity=1, aks-keybag=1, and native Touch ID lock screen).
   * package/ShengBattmgr.h, package/ShengBattmgr.c, package/ShengChargeAuth.c:
     OS4.0.4.0.XNXCNXM battmgr property ID +1 shift (UniXNU-sheng#259):
     0xe4u -> 0xe5u, 0xa5 -> 0xa6, 0xa6 -> 0xa7, 0xa7 -> 0xa8.
-  * drivers/QcomIris/{kernel/VtHost.cpp,src/IrisSession.c,tests/session_host.c}:
-    Backport UniXNU/QcomIris#4 (3944d59434) — macOS IOSurface trap 4/5 release
-    fix, AV1 TD ordering, linear NV12/P010 UBWC stride omission, and AV1 HFI
-    enum/subscription fixes (idempotently skipped if SurfaceTrapRelease is
-    already present upstream), plus UniXNU/QcomIris#6 (1e8b549dd2) — avoid
-    premature per-frame dfin idle close and replay overflow in VtHost.cpp
-    (idempotently skipped if already present upstream).
+  * drivers/QcomIris/{kernel/VtHost.cpp,kernel/VtHevcCapabilities.h,
+    src/IrisSession.c,tests/session_host.c}:
+    Backport UniXNU/QcomIris#4 (3944d59434), UniXNU/QcomIris#6 (1e8b549dd2),
+    and UniXNU/QcomIris#8 (HEVC Main/Main 10 VideoToolbox dcap capabilities),
+    each idempotently skipped if already present upstream.
   * package/WifiNet.cpp:
-    Emit APPLE80211_M_SCAN_CACHE_UPDATED (kEvScanCacheUpdated = 15) when
-    kScanResult iteration finishes with results (gScanCursor > 0), fixing
-    macOS 27.3 locationd CWScanCacheDidUpdateNotification (idempotently
-    skipped if kEvScanCacheUpdated is already present upstream).
+    Emit APPLE80211_M_SCAN_CACHE_UPDATED (kEvScanCacheUpdated = 15) if missing
+    upstream (idempotently skipped on v1.1.0+).
+  * package/ButtonProbe.cpp:
+    Backport UniXNU-sheng#373 (check live backlight BL_EN gating so power key
+    wakes an already-dark panel instead of re-entering sleep; idempotently
+    skipped if already present upstream).
 
 The [userdata] section name is intentionally kept so the current UniXNU build
 scripts work unchanged; only the partition name used by the XNU driver and the
@@ -86,8 +86,165 @@ OS4_BATTMGR_PATCHES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 )
 
 QCOM_IRIS_VTHOST_PATH = "drivers/QcomIris/kernel/VtHost.cpp"
+QCOM_IRIS_HEVC_CAP_PATH = "drivers/QcomIris/kernel/VtHevcCapabilities.h"
 QCOM_IRIS_SESSION_PATH = "drivers/QcomIris/src/IrisSession.c"
 QCOM_IRIS_SESSION_TEST_PATH = "drivers/QcomIris/tests/session_host.c"
+
+QCOM_IRIS_HEVC_CAP_CONTENT = """\
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+
+#include "VtWire.h"
+
+namespace vtwire {
+
+// The decoder list selects the implementation. AVFoundation separately queries
+// HEVC profiles through dcap before opening a decompression session.
+inline void hevcCapabilities(Writer &w, const Header &h, Plist &p) {
+    // Main and Main 10, through level 5.0 (general_level_idc 150, UHD at 30 fps).
+    const int profiles[] = {p.integer(1), p.integer(2)};
+    const int names[] = {p.string("1"), p.string("2")};
+    const int keys[] = {p.string("VTIsHardwareAccelerated"), p.string("VTMaxDecodeLevel"), p.string("VTMaxPlaybackLevel")};
+    const int values[] = {p.boolean(true), p.integer(150), p.integer(150)};
+    const int limits = p.dict(keys, values, 3);
+    const int details[] = {limits, limits};
+    const int fields[] = {p.string("VTSupportedProfiles"), p.string("VTPerProfileSupport")};
+    const int data[] = {p.array(profiles, 2), p.dict(names, details, 2)};
+    w.header(h.type, FlagReply, h.uuid, h.request);
+    w.s32(cc(",err"), 0);
+    w.plist(cc(",dca"), p, p.dict(fields, data, 2));
+}
+
+} // namespace vtwire
+"""
+
+QCOM_IRIS_PR8_VTHOST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        '#include "VtWire.h"\n#include "IrisMedia.h"',
+        '#include "VtWire.h"\n#include "VtHevcCapabilities.h"\n#include "IrisMedia.h"',
+    ),
+    (
+        "    return offered != 0;\n"
+        "}\n"
+        "\n"
+        "void decoderList(Client *c, const Header &h) {",
+        "    return offered != 0;\n"
+        "}\n"
+        "\n"
+        "void decoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {\n"
+        "    int32_t codec = 0;\n"
+        "    if (!(h.flags & FlagRequest)) return;\n"
+        '    if (!paramS32(m, n, cc(",cod"), codec) || codec != int32_t(cc("hvc1")) ||\n'
+        "        !hevcOffered() || decoderDevice() == ~0u) {\n"
+        "        replyStatus(c, h, -12900);\n"
+        "        return;\n"
+        "    }\n"
+        "    Plist *p = new Plist();\n"
+        "    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(1024));\n"
+        "    Writer w(buffer, 1024);\n"
+        "    if (p && buffer) hevcCapabilities(w, h, *p);\n"
+        "    if (p && buffer && w.ok()) sendToGuest(c, w, buffer);\n"
+        "    else replyStatus(c, h, -12904);\n"
+        "    delete p;\n"
+        "    if (buffer) IOFree(buffer, 1024);\n"
+        "}\n"
+        "\n"
+        "void decoderList(Client *c, const Header &h) {",
+    ),
+    (
+        '    case cc("decs"): decoderList(c, h); break;',
+        '    case cc("decs"): decoderList(c, h); break;\n'
+        '    case cc("dcap"): decoderCapabilities(c, h, m, n); break;',
+    ),
+)
+
+BUTTON_PROBE_PATH = "package/ButtonProbe.cpp"
+BUTTON_PROBE_PR373_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));",
+        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n"
+        "extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));",
+    ),
+    (
+        "    return mask;\n"
+        "}\n"
+        "\n"
+        "bool setup() {",
+        "    return mask;\n"
+        "}\n"
+        "\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "// native_legacy_panel_off only tracks the compositor's latest blank intent. After WindowServer disables the display,\n"
+        "// lock-screen UI swaps can still be submitted and clear it back to 0 while the panel stays dark, so a power press\n"
+        "// would be mistaken for a locked-with-panel-on press, swallowed, and turned into another sleepSystem(). Check the\n"
+        "// live backlight BL_EN gate too, and only when BL_EN gating is enabled: the 0% slider remains enabled at a dim DBV,\n"
+        "// so mask 0 means display-off/sleep (or lid closed), not brightness zero.\n"
+        "bool displayAlreadyDark() {\n"
+        "    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return true;\n"
+        "    if (&native_backlight_bl_en && __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE) != 0u &&\n"
+        "        __atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE) == 0u) return true;\n"
+        "    return false;\n"
+        "}\n"
+        "#endif\n"
+        "\n"
+        "bool setup() {",
+    ),
+    (
+        "    bool physicalPowerDown = false;\n"
+        "    bool lockScreenPowerSleep = false;\n"
+        "#endif",
+        "    bool physicalPowerDown = false;\n"
+        "    bool lockScreenPowerSleep = false;\n"
+        "    bool powerKeyWakesDisplay = false;\n"
+        "#endif",
+    ),
+    (
+        "            powerHoldUntil = 0;\n"
+        "            lockScreenPowerSleep = false;\n"
+        "#endif",
+        "            powerHoldUntil = 0;\n"
+        "            lockScreenPowerSleep = false;\n"
+        "            powerKeyWakesDisplay = false;\n"
+        "#endif",
+    ),
+    (
+        "            if (physicalPowerPressed) {\n"
+        "                const bool panelOff = &native_legacy_panel_off &&\n"
+        "                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;\n"
+        "                if (!panelOff) {\n"
+        "                    bool locked = false;\n"
+        "                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;\n"
+        "                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);\n"
+        "                    if (locked) lockScreenPowerSleep = true;\n"
+        "                }\n"
+        "            }\n"
+        "            if (lockScreenPowerSleep) mask &= ~kReportPower;\n"
+        "            if (physicalPowerReleased && lockScreenPowerSleep) {\n"
+        "                lockScreenPowerSleep = false;\n"
+        "                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();\n"
+        "            }",
+        "            if (physicalPowerPressed) {\n"
+        "                if (displayAlreadyDark()) {\n"
+        "                    // The panel is already off: this press must wake the display, never enter another sleep.\n"
+        "                    powerKeyWakesDisplay = true;\n"
+        '                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");\n'
+        "                } else {\n"
+        "                    bool locked = false;\n"
+        "                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;\n"
+        "                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);\n"
+        "                    if (locked) lockScreenPowerSleep = true;\n"
+        "                }\n"
+        "            }\n"
+        "            if (lockScreenPowerSleep || powerKeyWakesDisplay) mask &= ~kReportPower;\n"
+        "            if (physicalPowerReleased) {\n"
+        "                if (lockScreenPowerSleep) {\n"
+        "                    lockScreenPowerSleep = false;\n"
+        "                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();\n"
+        "                }\n"
+        "                powerKeyWakesDisplay = false;\n"
+        "            }",
+    ),
+)
 
 QCOM_IRIS_VTHOST_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     (
@@ -553,12 +710,6 @@ def patch_board_text(text: str, first_lba: int, last_lba: int, data_gib: int) ->
                     seen_last += 1
         elif section == MACOS_PAYLOAD_SECTION:
             if re.match(r'^\s*"?kernel_args"?\s*=\s*\[', body):
-                body = replace_exact_once(
-                    body,
-                    '"aks-keybag=1"',
-                    '"aks-keybag=1", "aks-screen-lock=0"',
-                    f"board.toml [{'.'.join(MACOS_PAYLOAD_SECTION)}] kernel_args",
-                )
                 seen_macos_kargs += 1
         match = re.match(r'^(\s*)"?data_gib"?\s*=\s*\d+(.*)$', body)
         if match:
@@ -597,8 +748,9 @@ def patch_os4_battmgr_text(rel_path: str, text: str, replacements: tuple[tuple[s
     return updated
 
 
-def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str, str]:
+def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str, str, str]:
     vthost_path = device_dir / QCOM_IRIS_VTHOST_PATH
+    hevc_cap_path = device_dir / QCOM_IRIS_HEVC_CAP_PATH
     session_path = device_dir / QCOM_IRIS_SESSION_PATH
     test_path = device_dir / QCOM_IRIS_SESSION_TEST_PATH
     if not vthost_path.is_file():
@@ -639,9 +791,18 @@ def prepare_qcom_iris_updates(device_dir: Path) -> tuple[list[tuple[Path, str]],
         )
         pr6_status = "patched"
 
+    if "decoderCapabilities(" in updated_vthost or hevc_cap_path.is_file():
+        pr8_status = "already_present"
+    else:
+        updated_vthost = patch_os4_battmgr_text(
+            QCOM_IRIS_VTHOST_PATH, updated_vthost, QCOM_IRIS_PR8_VTHOST_REPLACEMENTS
+        )
+        updates.append((hevc_cap_path, QCOM_IRIS_HEVC_CAP_CONTENT))
+        pr8_status = "patched"
+
     if updated_vthost != vthost_text:
         updates.insert(0, (vthost_path, updated_vthost))
-    return updates, pr4_status, pr6_status
+    return updates, pr4_status, pr6_status, pr8_status
 
 
 def prepare_wifi_scan_cache_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
@@ -653,6 +814,17 @@ def prepare_wifi_scan_cache_updates(device_dir: Path) -> tuple[list[tuple[Path, 
         return [], "already_present"
     updated = patch_os4_battmgr_text(WIFI_NET_PATH, text, WIFI_NET_REPLACEMENTS)
     return [(wifi_path, updated)], "patched"
+
+
+def prepare_button_probe_updates(device_dir: Path) -> tuple[list[tuple[Path, str]], str]:
+    button_path = device_dir / BUTTON_PROBE_PATH
+    if not button_path.is_file():
+        raise PatchError(f"ButtonProbe.cpp not found at {button_path}")
+    text = button_path.read_text(encoding="utf-8")
+    if "displayAlreadyDark" in text:
+        return [], "already_present"
+    updated = patch_os4_battmgr_text(BUTTON_PROBE_PATH, text, BUTTON_PROBE_PR373_REPLACEMENTS)
+    return [(button_path, updated)], "patched"
 
 
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
@@ -707,8 +879,9 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
             rel_path, target.read_text(encoding="utf-8"), replacements
         )
         battmgr_updates.append((target, patched_text))
-    iris_updates, iris_pr4_status, iris_pr6_status = prepare_qcom_iris_updates(device_dir)
+    iris_updates, iris_pr4_status, iris_pr6_status, iris_pr8_status = prepare_qcom_iris_updates(device_dir)
     wifi_updates, wifi_status = prepare_wifi_scan_cache_updates(device_dir)
+    button_updates, button_status = prepare_button_probe_updates(device_dir)
 
     # Validate the patched TOML before writing any file.
     try:
@@ -730,8 +903,10 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     macos_kargs = macos.get("payload", {}).get("kernel_args")
     if not isinstance(macos_kargs, list) or not all(isinstance(x, str) for x in macos_kargs):
         raise PatchError("patched macOS kernel_args validation failed")
-    if "aks-keybag=1" not in macos_kargs or "aks-screen-lock=0" not in macos_kargs:
-        raise PatchError("patched macOS kernel_args missing aks-keybag=1 or aks-screen-lock=0")
+    if "aks-keybag=1" not in macos_kargs:
+        raise PatchError("patched macOS kernel_args missing aks-keybag=1")
+    if "aks-screen-lock=0" in macos_kargs:
+        raise PatchError("patched macOS kernel_args must not disable soft screen-lock when Touch ID is enabled")
     if "aks-data-identity=1" not in macos_kargs:
         raise PatchError("patched macOS kernel_args missing aks-data-identity=1")
     if "data-reset=1" in macos_kargs or "aks-data-identity=2" in macos_kargs:
@@ -749,10 +924,12 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         "data_gib": data_gib,
         "macos_kernel_args_bytes": kargs_bytes,
         "os4_battmgr_patched": True,
-        "aks_screen_lock_disabled": True,
+        "aks_screen_lock_disabled": False,
         "qcom_iris_pr4": iris_pr4_status,
         "qcom_iris_pr6": iris_pr6_status,
+        "qcom_iris_pr8": iris_pr8_status,
         "wifi_scan_cache_updated": wifi_status,
+        "button_probe_pr373": button_status,
         **geometry,
     }
 
@@ -763,6 +940,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     for target, patched_text in iris_updates:
         target.write_text(patched_text, encoding="utf-8", newline="\n")
     for target, patched_text in wifi_updates:
+        target.write_text(patched_text, encoding="utf-8", newline="\n")
+    for target, patched_text in button_updates:
         target.write_text(patched_text, encoding="utf-8", newline="\n")
 
     if output is not None:

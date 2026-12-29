@@ -64,11 +64,17 @@ enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, Sl
 """
 
 VTHOST_CPP = "\n\n".join(
-    old for old, _ in (patch.QCOM_IRIS_VTHOST_REPLACEMENTS + patch.QCOM_IRIS_PR6_VTHOST_REPLACEMENTS)
+    old
+    for old, _ in (
+        patch.QCOM_IRIS_VTHOST_REPLACEMENTS
+        + patch.QCOM_IRIS_PR6_VTHOST_REPLACEMENTS
+        + patch.QCOM_IRIS_PR8_VTHOST_REPLACEMENTS
+    )
 ) + "\n"
 IRIS_SESSION_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_REPLACEMENTS) + "\n"
 IRIS_SESSION_TEST_C = "\n\n".join(old for old, _ in patch.QCOM_IRIS_SESSION_TEST_REPLACEMENTS) + "\n"
 WIFI_NET_CPP = "\n\n".join(old for old, _ in patch.WIFI_NET_REPLACEMENTS) + "\n"
+BUTTON_PROBE_CPP = "\n\n".join(old for old, _ in patch.BUTTON_PROBE_PR373_REPLACEMENTS) + "\n"
 
 
 def make_device(base: Path) -> Path:
@@ -87,6 +93,7 @@ def make_device(base: Path) -> Path:
     (device / patch.QCOM_IRIS_SESSION_PATH).write_text(IRIS_SESSION_C, encoding="utf-8")
     (device / patch.QCOM_IRIS_SESSION_TEST_PATH).write_text(IRIS_SESSION_TEST_C, encoding="utf-8")
     (device / patch.WIFI_NET_PATH).write_text(WIFI_NET_CPP, encoding="utf-8")
+    (device / patch.BUTTON_PROBE_PATH).write_text(BUTTON_PROBE_CPP, encoding="utf-8")
     return device
 
 
@@ -126,8 +133,9 @@ class PatchUnixnuShengTests(unittest.TestCase):
 
                 kargs = board["os_overrides"]["macos-27.3-26C5035r"]["payload"]["kernel_args"]
                 self.assertIn("aks-keybag=1", kargs)
-                self.assertIn("aks-screen-lock=0", kargs)
+                self.assertNotIn("aks-screen-lock=0", kargs)
                 self.assertIn("aks-data-identity=1", kargs)
+                self.assertFalse(report["aks_screen_lock_disabled"])
                 self.assertLess(len(" ".join(kargs).encode("utf-8")), 1000)
 
                 self.assertIn(
@@ -144,11 +152,15 @@ class PatchUnixnuShengTests(unittest.TestCase):
                 )
                 self.assertEqual(report["qcom_iris_pr4"], "patched")
                 self.assertEqual(report["qcom_iris_pr6"], "patched")
+                self.assertEqual(report["qcom_iris_pr8"], "patched")
                 vthost = (device / patch.QCOM_IRIS_VTHOST_PATH).read_text(encoding="utf-8")
                 self.assertIn("SurfaceTrapRelease = 4", vthost)
                 self.assertIn("av1LeadingTdLength", vthost)
                 self.assertIn("vt %u idle close (replay %u)", vthost)
                 self.assertIn("s->resync = true;", vthost)
+                self.assertIn('#include "VtHevcCapabilities.h"', vthost)
+                self.assertIn('case cc("dcap"): decoderCapabilities(c, h, m, n); break;', vthost)
+                self.assertTrue((device / patch.QCOM_IRIS_HEVC_CAP_PATH).is_file())
                 iris_c = (device / patch.QCOM_IRIS_SESSION_PATH).read_text(encoding="utf-8")
                 self.assertIn("HFI_PROP_WORST_COMPRESSION_RATIO", iris_c)
                 self.assertIn("HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain", iris_c)
@@ -161,6 +173,29 @@ class PatchUnixnuShengTests(unittest.TestCase):
                 self.assertIn("kEvScanDone = 10, kEvScanCacheUpdated = 15", wifi_cpp)
                 self.assertIn("(code != kEvScanDone && code != kEvScanCacheUpdated) || error", wifi_cpp)
                 self.assertIn("if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0);", wifi_cpp)
+                self.assertEqual(report["button_probe_pr373"], "patched")
+                button_cpp = (device / patch.BUTTON_PROBE_PATH).read_text(encoding="utf-8")
+                self.assertIn("native_backlight_bl_en[6]", button_cpp)
+                self.assertIn("bool displayAlreadyDark()", button_cpp)
+                self.assertIn("powerKeyWakesDisplay = true;", button_cpp)
+
+    def test_button_probe_idempotent_skip_and_strict_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            updates, status = patch.prepare_button_probe_updates(device)
+            self.assertEqual(status, "patched")
+            self.assertEqual(len(updates), 1)
+            updates[0][0].write_text(updates[0][1], encoding="utf-8", newline="\n")
+            updates2, status2 = patch.prepare_button_probe_updates(device)
+            self.assertEqual(status2, "already_present")
+            self.assertEqual(updates2, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            device = make_device(Path(tmp))
+            (device / patch.BUTTON_PROBE_PATH).write_text("// mismatched\n", encoding="utf-8")
+            with self.assertRaises(patch.PatchError):
+                patch.apply_patch(device, 142, data_gib=122)
+            self.assertEqual((device / "board.toml").read_text(encoding="utf-8"), BOARD_TOML)
 
     def test_wifi_scan_cache_idempotent_skip_and_strict_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -183,13 +218,13 @@ class PatchUnixnuShengTests(unittest.TestCase):
     def test_qcom_iris_idempotent_skip_and_strict_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             device = make_device(Path(tmp))
-            updates, pr4, pr6 = patch.prepare_qcom_iris_updates(device)
-            self.assertEqual((pr4, pr6), ("patched", "patched"))
-            self.assertEqual(len(updates), 3)
+            updates, pr4, pr6, pr8 = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual((pr4, pr6, pr8), ("patched", "patched", "patched"))
+            self.assertEqual(len(updates), 4)
             for target, text in updates:
                 target.write_text(text, encoding="utf-8", newline="\n")
-            updates2, pr4_2, pr6_2 = patch.prepare_qcom_iris_updates(device)
-            self.assertEqual((pr4_2, pr6_2), ("already_present", "already_present"))
+            updates2, pr4_2, pr6_2, pr8_2 = patch.prepare_qcom_iris_updates(device)
+            self.assertEqual((pr4_2, pr6_2, pr8_2), ("already_present", "already_present", "already_present"))
             self.assertEqual(updates2, [])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,7 +321,9 @@ class WorkflowAndScriptChecks(unittest.TestCase):
         self.assertIn('default: "128"', text)
         self.assertIn("required: true", text)
         self.assertIn("repository: UniXNU/UniXNU-sheng", text)
-        self.assertIn("ref: main", text)
+        self.assertIn("sheng_ref:", text)
+        self.assertIn('default: "v1.1.1"', text)
+        self.assertIn("device/configs/companion-pins.toml", text)
         self.assertIn("tools/patch_unixnu_sheng.py", text)
         self.assertNotIn("--device-dir", text)
         self.assertIn('args=(device --partition-gib "$MACOS_PARTITION_GIB"', text)
